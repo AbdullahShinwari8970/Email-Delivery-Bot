@@ -9,6 +9,7 @@ See README.md for setup (Gmail OAuth credentials + Gemini API key).
 
 import base64
 import logging
+import re
 import os
 import sys
 import time
@@ -70,6 +71,8 @@ POLL_INTERVAL_SECONDS = int(os.environ.get("POLL_INTERVAL_SECONDS", "60"))
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 LABEL_NAME = "LLM-Processed"
+
+MAX_BOT_REPLIES_PER_THREAD = int(os.environ.get("MAX_BOT_REPLIES_PER_THREAD", "5"))
 
 # Senders containing any of these are never replied to.
 NO_REPLY_SENDERS = ("noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon", "postmaster")
@@ -152,15 +155,42 @@ def extract_plain_text(payload):
     return ""
 
 
-def thread_has_reply_from_me(service, thread_id):
-    """Loop-prevention: has any message in this thread already been sent by us?"""
-    thread = service.users().threads().get(userId="me", id=thread_id, format="metadata",
-                                            metadataHeaders=["From"]).execute()
-    for msg in thread.get("messages", []):
-        from_header = get_header(msg["payload"]["headers"], "From").lower()
-        if MY_EMAIL in from_header:
-            return True
-    return False
+def strip_quoted_text(text):
+    """Remove the quoted earlier email that mail clients add under a reply."""
+    text = re.split(r"\n[^\n]*On .{0,200}?wrote:\s*\n", text, maxsplit=1, flags=re.S)[0]
+    lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith(">")]
+    return "\n".join(lines).strip()
+
+
+def get_thread_context(service, thread_id, current_msg_id):
+    """
+    Looks at the whole conversation and returns:
+      - already_answered: we've already replied AFTER this message
+      - my_reply_count:   how many replies the bot has sent in this thread
+      - history:          earlier messages as text, for Gemini to use as context
+    """
+    thread = service.users().threads().get(userId="me", id=thread_id, format="full").execute()
+    messages = sorted(thread.get("messages", []), key=lambda m: int(m.get("internalDate", 0)))
+
+    current_time = next(int(m["internalDate"]) for m in messages if m["id"] == current_msg_id)
+    my_reply_count = 0
+    already_answered = False
+    history = []
+
+    for m in messages:
+        sender = get_header(m["payload"]["headers"], "From")
+        from_me = MY_EMAIL in sender.lower()
+        when = int(m.get("internalDate", 0))
+        if from_me:
+            my_reply_count += 1
+            if when > current_time:
+                already_answered = True
+        if when < current_time:
+            body = strip_quoted_text(extract_plain_text(m["payload"]))[:2000]
+            who = "US (the auto-responder)" if from_me else sender
+            history.append(f"From: {who}\n{body}")
+
+    return already_answered, my_reply_count, "\n\n".join(history)
 
 
 # ---------------------------------------------------------------------------
@@ -193,7 +223,16 @@ def get_fallback_models():
     return _fallback_models
 
 
-def build_prompt(email_body):
+def build_prompt(email_body, history=""):
+    if history:
+        email_body = (
+            "(This is a follow-up in an ongoing conversation. Use the earlier "
+            "messages for context, answer the NEW message, and don't repeat "
+            "information already given unless asked.)\n\n"
+            "--- EARLIER MESSAGES IN THIS CONVERSATION (oldest first) ---\n"
+            + history + "\n--- END OF EARLIER MESSAGES ---\n\n"
+            "--- NEW MESSAGE TO REPLY TO ---\n" + email_body
+        )
     if COMPANY_POLICY:
         return (
             "You are the email auto-responder for the company described in the "
@@ -205,10 +244,10 @@ def build_prompt(email_body):
     return HARDCODED_PROMPT + email_body
 
 
-def _generate(model, email_body):
+def _generate(model, email_body, history=""):
     response = gemini_client.models.generate_content(
         model=model,
-        contents=build_prompt(email_body),
+        contents=build_prompt(email_body, history),
     )
     return (response.text or "").strip()
 
@@ -218,7 +257,7 @@ def _is_busy(err):
     return code in BUSY_CODES or "UNAVAILABLE" in str(err) or "RESOURCE_EXHAUSTED" in str(err)
 
 
-def ask_llm(email_body: str) -> str:
+def ask_llm(email_body: str, history: str = "") -> str:
     global _current_model
     model = _current_model or GEMINI_MODEL
 
@@ -229,7 +268,7 @@ def ask_llm(email_body: str) -> str:
             time.sleep(wait)
         try:
             log.info(f"Asking Gemini ({model}) to write a reply...")
-            return _generate(model, email_body)
+            return _generate(model, email_body, history)
         except Exception as e:
             if not _is_busy(e):
                 raise
@@ -241,7 +280,7 @@ def ask_llm(email_body: str) -> str:
             continue
         log.warning(f"Trying backup model {backup}...")
         try:
-            reply = _generate(backup, email_body)
+            reply = _generate(backup, email_body, history)
             _current_model = backup
             log.info(f"Switched to {backup} - will use it first from now on")
             return reply
@@ -288,19 +327,28 @@ def process_message(service, label_id, msg_meta):
         return
 
     thread_id = msg["threadId"]
-    if thread_has_reply_from_me(service, thread_id):
-        # Already replied somewhere in this thread — avoid mail-loop pingpong.
-        log.info(f"Skipping - already replied in this thread ({from_header})")
+    already_answered, my_reply_count, history = get_thread_context(service, thread_id, msg_id)
+    if already_answered:
+        log.info(f"Skipping - already answered this message ({from_header})")
+        mark_processed(service, label_id, msg_id)
+        return
+    if my_reply_count >= MAX_BOT_REPLIES_PER_THREAD:
+        # Safety cap so two bots can't email each other forever.
+        log.warning(f"Skipping - already sent {my_reply_count} replies in this thread "
+                    f"(limit {MAX_BOT_REPLIES_PER_THREAD}) ({from_header})")
         mark_processed(service, label_id, msg_id)
         return
 
     subject = get_header(headers, "Subject") or "(no subject)"
     message_id_header = get_header(headers, "Message-ID")
-    body = extract_plain_text(msg["payload"]) or "(no plain-text body found)"
+    body = strip_quoted_text(extract_plain_text(msg["payload"])) or "(no plain-text body found)"
 
-    log.info(f"Processing email from {from_header} - {subject!r}")
+    if history:
+        log.info(f"Processing follow-up from {from_header} - {subject!r} (reply {my_reply_count + 1} in this conversation)")
+    else:
+        log.info(f"Processing email from {from_header} - {subject!r}")
 
-    reply_text = ask_llm(body)
+    reply_text = ask_llm(body, history)
     send_reply(service, from_header, subject, reply_text, thread_id, message_id_header)
     mark_processed(service, label_id, msg_id)
 
